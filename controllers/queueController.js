@@ -3,6 +3,7 @@ const Campaign = require("../models/Campaign");
 const CallLog = require("../models/CallLog");
 const sheets = require("../config/googleSheets");
 
+// CREATE / SYNC CALLING QUEUE
 exports.createCallingQueue = async (req, res) => {
   try {
     const { campaignId } = req.body;
@@ -26,13 +27,14 @@ exports.createCallingQueue = async (req, res) => {
       });
     }
 
-    if (campaign.status !== "draft") {
+    if (!["draft", "pending"].includes(campaign.status)) {
       return res.status(400).json({
         success: false,
-        message: "Only draft campaigns can be queued"
+        message: "Campaign cannot be queued in its current status"
       });
     }
 
+    // READ GOOGLE SHEET
     const response = await sheets.spreadsheets.values.get({
       spreadsheetId: process.env.GOOGLE_SHEET_ID,
       range: process.env.GOOGLE_SHEET_RANGE || "Sheet1!A:C"
@@ -50,67 +52,111 @@ exports.createCallingQueue = async (req, res) => {
       .filter(student =>
         student.name &&
         student.mobile &&
-        student.status === "pending"
+        ["pending", "completed"].includes(student.status)
       );
 
-    if (students.length === 0) {
+    const pendingStudents = students.filter(
+      student => student.status === "pending"
+    );
+
+    if (pendingStudents.length === 0) {
       return res.status(400).json({
         success: false,
-        message: "No pending students found"
+        message: "No pending students found in Google Sheet"
       });
     }
 
+    // GET EXISTING CALL LOGS
     const existingLogs = await CallLog.find({
       campaignId: campaign._id
-    }).select("sheetRowNumber");
+    });
 
-    const existingRows = new Set(
-      existingLogs.map(log => log.sheetRowNumber)
+    const existingMap = new Map(
+      existingLogs.map(log => [log.sheetRowNumber, log])
     );
 
-    const newStudents = students.filter(
-      student => !existingRows.has(student.rowNumber)
-    );
+    let addedCount = 0;
+    let resetCount = 0;
 
-    if (newStudents.length === 0) {
-      return res.status(409).json({
-        success: false,
-        message: "Calling queue already exists"
-      });
+    // SYNC PENDING STUDENTS
+    for (const student of pendingStudents) {
+      const existingLog = existingMap.get(student.rowNumber);
+
+      if (existingLog) {
+        existingLog.studentName = student.name;
+        existingLog.mobile = student.mobile;
+
+        // Reset only terminal statuses for testing.
+        if (
+          ["completed", "failed", "no_answer", "busy"].includes(
+            existingLog.status
+          )
+        ) {
+          existingLog.status = "pending";
+          existingLog.callSid = undefined;
+          existingLog.callDuration = undefined;
+          existingLog.calledAt = undefined;
+
+          await existingLog.save();
+          resetCount++;
+        }
+      } else {
+        await CallLog.create({
+          campaignId: campaign._id,
+          studentName: student.name,
+          mobile: student.mobile,
+          sheetRowNumber: student.rowNumber,
+          status: "pending"
+        });
+
+        addedCount++;
+      }
     }
 
-    const logs = newStudents.map(student => ({
+    // UPDATE CAMPAIGN COUNTS
+    const totalLogs = await CallLog.countDocuments({
+      campaignId: campaign._id
+    });
+
+    const completedLogs = await CallLog.countDocuments({
       campaignId: campaign._id,
-      studentName: student.name,
-      mobile: student.mobile,
-      sheetRowNumber: student.rowNumber,
-      status: "pending"
-    }));
+      status: "completed"
+    });
 
-    await CallLog.insertMany(logs);
+    const failedLogs = await CallLog.countDocuments({
+      campaignId: campaign._id,
+      status: { $in: ["failed", "no_answer", "busy"] }
+    });
 
-    campaign.totalStudents = newStudents.length;
+    campaign.totalStudents = totalLogs;
+    campaign.completedCalls = completedLogs;
+    campaign.failedCalls = failedLogs;
     campaign.status = "pending";
+
     await campaign.save();
 
-    res.status(201).json({
+    return res.status(200).json({
       success: true,
-      message: "Calling queue created successfully",
-      totalStudents: newStudents.length
+      message: "Calling queue synchronized successfully",
+      totalStudents: totalLogs,
+      pendingStudents: pendingStudents.length,
+      addedStudents: addedCount,
+      resetStudents: resetCount
     });
 
   } catch (error) {
-    console.error("Queue Error:", error.message);
+    console.error("Queue Error:", error);
 
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
-      message: "Unable to create calling queue"
+      message: "Unable to create calling queue",
+      error: error.message
     });
   }
 };
 
 
-
+// GET CALLING QUEUE
 exports.getCallingQueue = async (req, res) => {
   try {
     const { campaignId } = req.params;
@@ -131,7 +177,7 @@ exports.getCallingQueue = async (req, res) => {
       campaignId: campaign._id
     }).sort({ createdAt: 1 });
 
-    res.json({
+    return res.json({
       success: true,
       campaign: {
         id: campaign._id,
@@ -144,7 +190,7 @@ exports.getCallingQueue = async (req, res) => {
     });
 
   } catch (error) {
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: error.message
     });
@@ -152,7 +198,7 @@ exports.getCallingQueue = async (req, res) => {
 };
 
 
-
+// GET NEXT PENDING STUDENT
 exports.getNextStudent = async (req, res) => {
   try {
     const { campaignId } = req.params;
@@ -182,7 +228,7 @@ exports.getNextStudent = async (req, res) => {
       });
     }
 
-    res.json({
+    return res.json({
       success: true,
       message: "Next student found",
       campaign: {
@@ -201,7 +247,7 @@ exports.getNextStudent = async (req, res) => {
     });
 
   } catch (error) {
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: error.message
     });
@@ -209,7 +255,7 @@ exports.getNextStudent = async (req, res) => {
 };
 
 
-
+// UPDATE CALL STATUS
 exports.updateCallStatus = async (req, res) => {
   try {
     const { campaignId, callLogId } = req.params;
@@ -266,38 +312,41 @@ exports.updateCallStatus = async (req, res) => {
       callLog.callSid = callSid;
     }
 
-    if (Number.isFinite(callDuration) && callDuration >= 0) {
-      callLog.callDuration = callDuration;
+    if (
+      callDuration !== undefined &&
+      Number.isFinite(Number(callDuration)) &&
+      Number(callDuration) >= 0
+    ) {
+      callLog.callDuration = Number(callDuration);
     }
 
     await callLog.save();
 
-    const logs = await CallLog.find({
-      campaignId: campaign._id
+    const completedCount = await CallLog.countDocuments({
+      campaignId: campaign._id,
+      status: "completed"
     });
 
-    campaign.completedCalls = logs.filter(
-      log => log.status === "completed"
-    ).length;
+    const failedCount = await CallLog.countDocuments({
+      campaignId: campaign._id,
+      status: { $in: ["failed", "no_answer", "busy"] }
+    });
 
-    campaign.failedCalls = logs.filter(
-      log => ["failed", "no_answer", "busy"].includes(log.status)
-    ).length;
+    campaign.completedCalls = completedCount;
+    campaign.failedCalls = failedCount;
 
     await campaign.save();
 
-    res.json({
+    return res.json({
       success: true,
       message: "Call status updated successfully",
       callLog
     });
 
   } catch (error) {
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: error.message
     });
   }
 };
-
-
