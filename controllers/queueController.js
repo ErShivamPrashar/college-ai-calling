@@ -34,7 +34,6 @@ exports.createCallingQueue = async (req, res) => {
       });
     }
 
-    // READ GOOGLE SHEET
     const response = await sheets.spreadsheets.values.get({
       spreadsheetId: process.env.GOOGLE_SHEET_ID,
       range: process.env.GOOGLE_SHEET_RANGE || "Sheet1!A:C"
@@ -52,85 +51,71 @@ exports.createCallingQueue = async (req, res) => {
       .filter(student =>
         student.name &&
         student.mobile &&
-        ["pending", "completed"].includes(student.status)
+        student.status === "pending"
       );
 
-    const pendingStudents = students.filter(
-      student => student.status === "pending"
-    );
-
-    if (pendingStudents.length === 0) {
+    if (students.length === 0) {
       return res.status(400).json({
         success: false,
         message: "No pending students found in Google Sheet"
       });
     }
 
-    // GET EXISTING CALL LOGS
-    const existingLogs = await CallLog.find({
-      campaignId: campaign._id
-    });
-
-    const existingMap = new Map(
-      existingLogs.map(log => [log.sheetRowNumber, log])
-    );
-
     let addedCount = 0;
-    let resetCount = 0;
+    let skippedCount = 0;
 
-    // SYNC PENDING STUDENTS
-    for (const student of pendingStudents) {
-      const existingLog = existingMap.get(student.rowNumber);
+    for (const student of students) {
+      const existingLog = await CallLog.findOne({
+        campaignId: campaign._id,
+        sheetRowNumber: student.rowNumber
+      });
 
       if (existingLog) {
-        existingLog.studentName = student.name;
-        existingLog.mobile = student.mobile;
-
-        // Reset only terminal statuses for testing.
-        if (
-          ["completed", "failed", "no_answer", "busy"].includes(
-            existingLog.status
-          )
-        ) {
-          existingLog.status = "pending";
-          existingLog.callSid = undefined;
-          existingLog.callDuration = undefined;
-          existingLog.calledAt = undefined;
-
+        // Never reset completed or previously processed calls.
+        if (existingLog.status === "pending") {
+          existingLog.studentName = student.name;
+          existingLog.mobile = student.mobile;
           await existingLog.save();
-          resetCount++;
+        } else {
+          skippedCount++;
         }
-      } else {
-        await CallLog.create({
-          campaignId: campaign._id,
-          studentName: student.name,
-          mobile: student.mobile,
-          sheetRowNumber: student.rowNumber,
-          status: "pending"
-        });
 
-        addedCount++;
+        continue;
       }
+
+      await CallLog.create({
+        campaignId: campaign._id,
+        studentName: student.name,
+        mobile: student.mobile,
+        sheetRowNumber: student.rowNumber,
+        status: "pending"
+      });
+
+      addedCount++;
     }
 
-    // UPDATE CAMPAIGN COUNTS
     const totalLogs = await CallLog.countDocuments({
       campaignId: campaign._id
     });
 
-    const completedLogs = await CallLog.countDocuments({
+    const pendingCount = await CallLog.countDocuments({
+      campaignId: campaign._id,
+      status: "pending"
+    });
+
+    const completedCount = await CallLog.countDocuments({
       campaignId: campaign._id,
       status: "completed"
     });
 
-    const failedLogs = await CallLog.countDocuments({
+    const failedCount = await CallLog.countDocuments({
       campaignId: campaign._id,
       status: { $in: ["failed", "no_answer", "busy"] }
     });
 
     campaign.totalStudents = totalLogs;
-    campaign.completedCalls = completedLogs;
-    campaign.failedCalls = failedLogs;
+    campaign.completedCalls = completedCount;
+    campaign.failedCalls = failedCount;
     campaign.status = "pending";
 
     await campaign.save();
@@ -139,9 +124,9 @@ exports.createCallingQueue = async (req, res) => {
       success: true,
       message: "Calling queue synchronized successfully",
       totalStudents: totalLogs,
-      pendingStudents: pendingStudents.length,
+      pendingStudents: pendingCount,
       addedStudents: addedCount,
-      resetStudents: resetCount
+      skippedStudents: skippedCount
     });
 
   } catch (error) {
@@ -198,7 +183,7 @@ exports.getCallingQueue = async (req, res) => {
 };
 
 
-// GET NEXT PENDING STUDENT
+// GET NEXT PENDING STUDENT (READ ONLY)
 exports.getNextStudent = async (req, res) => {
   try {
     const { campaignId } = req.params;
@@ -255,6 +240,102 @@ exports.getNextStudent = async (req, res) => {
 };
 
 
+// CLAIM NEXT STUDENT (ATOMIC)
+exports.claimNextStudent = async (req, res) => {
+  try {
+    const { campaignId } = req.params;
+
+    const campaign = await Campaign.findOne({
+      _id: campaignId,
+      createdBy: req.user.id
+    });
+
+    if (!campaign) {
+      return res.status(404).json({
+        success: false,
+        message: "Campaign not found"
+      });
+    }
+
+    if (!["pending", "running"].includes(campaign.status)) {
+      return res.status(400).json({
+        success: false,
+        message: "Campaign is not ready for processing"
+      });
+    }
+
+    const now = new Date();
+
+    const expiresAt = new Date(
+      now.getTime() + 2 * 60 * 1000
+    );
+
+    const claimedStudent = await CallLog.findOneAndUpdate(
+      {
+        campaignId: campaign._id,
+        $or: [
+          { status: "pending" },
+          {
+            status: "claimed",
+            claimExpiresAt: { $lte: now }
+          },
+          {
+            status: "claimed",
+            claimExpiresAt: { $exists: false }
+          }
+        ]
+      },
+      {
+        $set: {
+          status: "claimed",
+          claimedAt: now,
+          claimExpiresAt: expiresAt
+        }
+      },
+      {
+        sort: { createdAt: 1 },
+        new: true,
+        runValidators: true
+      }
+    );
+
+    if (!claimedStudent) {
+      return res.json({
+        success: true,
+        message: "No available students in queue",
+        student: null
+      });
+    }
+
+    return res.json({
+      success: true,
+      message: "Student claimed successfully",
+      campaign: {
+        id: campaign._id,
+        title: campaign.title,
+        message: campaign.message,
+        language: campaign.language
+      },
+      student: {
+        id: claimedStudent._id,
+        name: claimedStudent.studentName,
+        mobile: claimedStudent.mobile,
+        rowNumber: claimedStudent.sheetRowNumber,
+        status: claimedStudent.status
+      }
+    });
+
+  } catch (error) {
+    console.error("Claim Error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: error.message
+    });
+  }
+};
+
+
 // UPDATE CALL STATUS
 exports.updateCallStatus = async (req, res) => {
   try {
@@ -301,11 +382,26 @@ exports.updateCallStatus = async (req, res) => {
       });
     }
 
+    if (
+      status === "initiated" &&
+      callLog.status !== "claimed"
+    ) {
+      return res.status(409).json({
+        success: false,
+        message: "Student must be claimed before initiating a call"
+      });
+    }
+
     callLog.status = status;
 
     if (status === "initiated") {
       callLog.callAttempts += 1;
       callLog.calledAt = new Date();
+      callLog.claimExpiresAt = undefined;
+    }
+
+    if (status !== "claimed") {
+      callLog.claimExpiresAt = undefined;
     }
 
     if (callSid) {
