@@ -9,6 +9,7 @@ const {
   getCallingQueue,
   getNextStudent,
   claimNextStudent,
+  releaseClaimedStudent,
   updateCallStatus
 } = require("../controllers/queueController");
 
@@ -16,8 +17,13 @@ router.post("/create", authMiddleware, createCallingQueue);
 
 router.get("/next/:campaignId", authMiddleware, getNextStudent);
 
-// Atomically claim the next available student
 router.post("/claim/:campaignId", authMiddleware, claimNextStudent);
+
+router.patch(
+  "/release/:campaignId/:callLogId",
+  authMiddleware,
+  releaseClaimedStudent
+);
 
 router.get("/:campaignId", authMiddleware, getCallingQueue);
 

@@ -446,3 +446,63 @@ exports.updateCallStatus = async (req, res) => {
     });
   }
 };
+
+
+
+// RELEASE CLAIMED STUDENT
+exports.releaseClaimedStudent = async (req, res) => {
+  try {
+    const { campaignId, callLogId } = req.params;
+
+    const campaign = await Campaign.findOne({
+      _id: campaignId,
+      createdBy: req.user.id
+    });
+
+    if (!campaign) {
+      return res.status(404).json({
+        success: false,
+        message: "Campaign not found"
+      });
+    }
+
+    const student = await CallLog.findOneAndUpdate(
+      {
+        _id: callLogId,
+        campaignId: campaign._id,
+        status: "claimed"
+      },
+      {
+        $set: {
+          status: "pending"
+        },
+        $unset: {
+          claimedAt: 1,
+          claimExpiresAt: 1
+        }
+      },
+      {
+        new: true
+      }
+    );
+
+    if (!student) {
+      return res.status(404).json({
+        success: false,
+        message: "Claimed student not found"
+      });
+    }
+
+    return res.json({
+      success: true,
+      message: "Student released back to pending queue",
+      student
+    });
+
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: error.message
+    });
+  }
+};
