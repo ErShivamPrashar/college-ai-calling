@@ -1,3 +1,4 @@
+
 const Conversation = require("../models/Conversation");
 
 exports.saveConversation = async (req, res) => {
@@ -28,15 +29,57 @@ exports.saveConversation = async (req, res) => {
         transcript: transcript || [],
         transcriptSummary: transcript_summary
       },
-      { new: true, upsert: true, runValidators: true }
+      { new: true, upsert: true }
     );
 
-    res.status(200).json({
+    res.json({
       success: true,
       message: "Conversation saved successfully",
       conversation
     });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: error.message
+    });
+  }
+};
 
+// Get all conversations
+exports.getConversations = async (req, res) => {
+  try {
+    const conversations = await Conversation.find()
+      .sort({ createdAt: -1 })
+      .limit(100);
+
+    res.json({
+      success: true,
+      total: conversations.length,
+      conversations
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: error.message
+    });
+  }
+};
+
+// Get single conversation
+exports.getConversationById = async (req, res) => {
+  try {
+    const conversation = await Conversation.findOne({
+      conversationId: req.params.conversationId
+    });
+
+    if (!conversation) {
+      return res.status(404).json({
+        success: false,
+        message: "Conversation not found"
+      });
+    }
+
+    res.json({ success: true, conversation });
   } catch (error) {
     res.status(500).json({
       success: false,
