@@ -548,3 +548,100 @@ exports.releaseClaimedStudent = async (req, res) => {
     });
   }
 };
+
+
+
+// PRE-CALL CONSENT RECHECK
+exports.preCallConsentCheck = async (req, res) => {
+  try {
+    const { campaignId, callLogId } = req.params;
+
+    const campaign = await Campaign.findOne({
+      _id: campaignId,
+      createdBy: req.user.id
+    });
+
+    if (!campaign) {
+      return res.status(404).json({
+        success: false,
+        message: "Campaign not found"
+      });
+    }
+
+    const callLog = await CallLog.findOne({
+      _id: callLogId,
+      campaignId: campaign._id
+    });
+
+    if (!callLog) {
+      return res.status(404).json({
+        success: false,
+        message: "Call record not found"
+      });
+    }
+
+    if (callLog.status !== "claimed") {
+      return res.status(409).json({
+        success: false,
+        message: "Student must be claimed before consent check"
+      });
+    }
+
+    // Read latest student data from Google Sheet
+    const rowNumber = callLog.sheetRowNumber;
+
+    const response = await sheets.spreadsheets.values.get({
+      spreadsheetId: process.env.GOOGLE_SHEET_ID,
+      range: `Sheet1!A${rowNumber}:E${rowNumber}`
+    });
+
+    const row = response.data.values?.[0] || [];
+
+    const latestConsent =
+      String(row[3] || "no").trim().toLowerCase() === "yes";
+
+    const latestOptOut =
+      String(row[4] || "no").trim().toLowerCase() === "yes";
+
+    // Update latest permission in MongoDB
+    callLog.consent = latestConsent;
+    callLog.optOut = latestOptOut;
+
+    // Block the call if consent is missing or student opted out
+    if (!latestConsent || latestOptOut) {
+      callLog.status = "pending";
+      callLog.claimedAt = undefined;
+      callLog.claimExpiresAt = undefined;
+
+      await callLog.save();
+
+      return res.status(200).json({
+        success: true,
+        eligible: false,
+        message: "Call blocked: consent missing or student opted out"
+      });
+    }
+
+    await callLog.save();
+
+    return res.status(200).json({
+      success: true,
+      eligible: true,
+      message: "Consent verified. Student is eligible for calling",
+      student: {
+        id: callLog._id,
+        name: callLog.studentName,
+        status: callLog.status
+      }
+    });
+
+  } catch (error) {
+    console.error("Pre-Call Consent Check Error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to verify student consent",
+      error: error.message
+    });
+  }
+};

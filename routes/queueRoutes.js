@@ -10,7 +10,8 @@ const {
   getNextStudent,
   claimNextStudent,
   releaseClaimedStudent,
-  updateCallStatus
+  updateCallStatus,
+  preCallConsentCheck
 } = require("../controllers/queueController");
 
 router.post("/create", authMiddleware, createCallingQueue);
@@ -23,6 +24,12 @@ router.patch(
   "/release/:campaignId/:callLogId",
   authMiddleware,
   releaseClaimedStudent
+);
+
+router.post(
+  "/precheck/:campaignId/:callLogId",
+  authMiddleware,
+  preCallConsentCheck
 );
 
 router.get("/:campaignId", authMiddleware, getCallingQueue);
