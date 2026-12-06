@@ -37,7 +37,9 @@ const conversationRoutes = require("./routes/conversationRoutes");
 
 app.use("/api/conversations", conversationRoutes);
 
+const optOutRoutes = require("./routes/optOutRoutes");
 
+app.use("/api/opt-out", optOutRoutes);
 
 
 
