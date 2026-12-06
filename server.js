@@ -33,6 +33,10 @@ const queueRoutes = require("./routes/queueRoutes");
 
 app.use("/api/queue", queueRoutes);
 
+const conversationRoutes = require("./routes/conversationRoutes");
+
+app.use("/api/conversations", conversationRoutes);
+
 
 
 
