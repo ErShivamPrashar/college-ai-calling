@@ -16,6 +16,17 @@ const conversationSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       ref: "CallLog"
     },
+    callLogStatus: {
+  type: String,
+  enum: [
+    "pending",
+    "completed",
+    "no_answer",
+    "busy",
+    "failed"
+  ],
+  default: "pending"
+},
     studentName: String,
     callStatus: String,
     callSuccessful: String,
