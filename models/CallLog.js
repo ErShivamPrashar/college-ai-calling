@@ -50,6 +50,15 @@ const callLogSchema = new mongoose.Schema(
     claimedAt: Date,
     claimExpiresAt: Date,
 
+    consent: {
+  type: Boolean,
+  default: false
+},
+optOut: {
+  type: Boolean,
+  default: false
+},
+
     calledAt: Date,
     callDuration: Number
   },

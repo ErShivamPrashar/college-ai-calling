@@ -1,4 +1,351 @@
 
+const Campaign = require("../models/Campaign");
+const CallLog = require("../models/CallLog");
+const sheets = require("../config/googleSheets");
+
+// CREATE / SYNC CALLING QUEUE
+exports.createCallingQueue = async (req, res) => {
+  try {
+    const { campaignId } = req.body;
+
+    if (!campaignId) {
+      return res.status(400).json({
+        success: false,
+        message: "Campaign ID is required"
+      });
+    }
+
+    const campaign = await Campaign.findOne({
+      _id: campaignId,
+      createdBy: req.user.id
+    });
+
+    if (!campaign) {
+      return res.status(404).json({
+        success: false,
+        message: "Campaign not found"
+      });
+    }
+
+    if (!["draft", "pending"].includes(campaign.status)) {
+      return res.status(400).json({
+        success: false,
+        message: "Campaign cannot be queued in its current status"
+      });
+    }
+
+    const response = await sheets.spreadsheets.values.get({
+      spreadsheetId: process.env.GOOGLE_SHEET_ID,
+      range: process.env.GOOGLE_SHEET_RANGE || "Sheet1!A:E"
+    });
+
+    const rows = response.data.values || [];
+
+    const students = rows.slice(1).map((row, index) => ({
+      name: String(row[0] || "").trim(),
+      mobile: String(row[1] || "").trim(),
+      status: String(row[2] || "pending").trim().toLowerCase(),
+      consent: String(row[3] || "no").trim().toLowerCase() === "yes",
+      optOut: String(row[4] || "no").trim().toLowerCase() === "yes",
+      rowNumber: index + 2
+    })).filter(student => student.name && student.mobile);
+
+    let addedCount = 0;
+    let skippedCount = 0;
+
+    for (const student of students) {
+      const existingLog = await CallLog.findOne({
+        campaignId: campaign._id,
+        sheetRowNumber: student.rowNumber
+      });
+
+      if (existingLog) {
+        // Always sync latest consent and opt-out preferences
+        existingLog.consent = student.consent;
+        existingLog.optOut = student.optOut;
+
+        // Never reset previously processed calls
+        if (existingLog.status === "pending") {
+          existingLog.studentName = student.name;
+          existingLog.mobile = student.mobile;
+        }
+
+        await existingLog.save();
+
+        continue;
+      }
+
+      if (
+        student.status !== "pending" ||
+        !student.consent ||
+        student.optOut
+      ) {
+        skippedCount++;
+        continue;
+      }
+
+      await CallLog.create({
+        campaignId: campaign._id,
+        studentName: student.name,
+        mobile: student.mobile,
+        sheetRowNumber: student.rowNumber,
+        consent: student.consent,
+        optOut: student.optOut,
+        status: "pending"
+      });
+
+      addedCount++;
+    }
+
+    const totalLogs = await CallLog.countDocuments({
+      campaignId: campaign._id
+    });
+
+    const pendingCount = await CallLog.countDocuments({
+      campaignId: campaign._id,
+      status: "pending",
+      consent: true,
+      optOut: false
+    });
+
+    const completedCount = await CallLog.countDocuments({
+      campaignId: campaign._id,
+      status: "completed"
+    });
+
+    const failedCount = await CallLog.countDocuments({
+      campaignId: campaign._id,
+      status: { $in: ["failed", "no_answer", "busy"] }
+    });
+
+    campaign.totalStudents = totalLogs;
+    campaign.completedCalls = completedCount;
+    campaign.failedCalls = failedCount;
+    campaign.status = "pending";
+
+    await campaign.save();
+
+    return res.status(200).json({
+      success: true,
+      message: "Calling queue synchronized successfully",
+      totalStudents: totalLogs,
+      pendingStudents: pendingCount,
+      addedStudents: addedCount,
+      skippedStudents: skippedCount
+    });
+
+  } catch (error) {
+    console.error("Queue Error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to create calling queue",
+      error: error.message
+    });
+  }
+};
+
+
+// GET CALLING QUEUE
+exports.getCallingQueue = async (req, res) => {
+  try {
+    const { campaignId } = req.params;
+
+    const campaign = await Campaign.findOne({
+      _id: campaignId,
+      createdBy: req.user.id
+    });
+
+    if (!campaign) {
+      return res.status(404).json({
+        success: false,
+        message: "Campaign not found"
+      });
+    }
+
+    const logs = await CallLog.find({
+      campaignId: campaign._id
+    }).sort({ createdAt: 1 });
+
+    return res.json({
+      success: true,
+      campaign: {
+        id: campaign._id,
+        title: campaign.title,
+        message: campaign.message,
+        status: campaign.status
+      },
+      total: logs.length,
+      queue: logs
+    });
+
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: error.message
+    });
+  }
+};
+
+
+// GET NEXT PENDING STUDENT
+exports.getNextStudent = async (req, res) => {
+  try {
+    const { campaignId } = req.params;
+
+    const campaign = await Campaign.findOne({
+      _id: campaignId,
+      createdBy: req.user.id
+    });
+
+    if (!campaign) {
+      return res.status(404).json({
+        success: false,
+        message: "Campaign not found"
+      });
+    }
+
+    const nextStudent = await CallLog.findOne({
+      campaignId: campaign._id,
+      status: "pending",
+      consent: true,
+      optOut: false
+    }).sort({ createdAt: 1 });
+
+    if (!nextStudent) {
+      return res.json({
+        success: true,
+        message: "No eligible pending students found",
+        student: null
+      });
+    }
+
+    return res.json({
+      success: true,
+      message: "Next eligible student found",
+      campaign: {
+        id: campaign._id,
+        title: campaign.title,
+        message: campaign.message,
+        language: campaign.language
+      },
+      student: {
+        id: nextStudent._id,
+        name: nextStudent.studentName,
+        mobile: nextStudent.mobile,
+        rowNumber: nextStudent.sheetRowNumber,
+        status: nextStudent.status
+      }
+    });
+
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: error.message
+    });
+  }
+};
+
+
+// CLAIM NEXT STUDENT (ATOMIC)
+exports.claimNextStudent = async (req, res) => {
+  try {
+    const { campaignId } = req.params;
+
+    const campaign = await Campaign.findOne({
+      _id: campaignId,
+      createdBy: req.user.id
+    });
+
+    if (!campaign) {
+      return res.status(404).json({
+        success: false,
+        message: "Campaign not found"
+      });
+    }
+
+    if (!["pending", "running"].includes(campaign.status)) {
+      return res.status(400).json({
+        success: false,
+        message: "Campaign is not ready for processing"
+      });
+    }
+
+    const now = new Date();
+
+    const expiresAt = new Date(
+      now.getTime() + 2 * 60 * 1000
+    );
+
+    const claimedStudent = await CallLog.findOneAndUpdate(
+      {
+        campaignId: campaign._id,
+        consent: true,
+        optOut: false,
+        $or: [
+          { status: "pending" },
+          {
+            status: "claimed",
+            claimExpiresAt: { $lte: now }
+          },
+          {
+            status: "claimed",
+            claimExpiresAt: { $exists: false }
+          }
+        ]
+      },
+      {
+        $set: {
+          status: "claimed",
+          claimedAt: now,
+          claimExpiresAt: expiresAt
+        }
+      },
+      {
+        sort: { createdAt: 1 },
+        new: true,
+        runValidators: true
+      }
+    );
+
+    if (!claimedStudent) {
+      return res.json({
+        success: true,
+        message: "No eligible students available",
+        student: null
+      });
+    }
+
+    return res.json({
+      success: true,
+      message: "Student claimed successfully",
+      campaign: {
+        id: campaign._id,
+        title: campaign.title,
+        message: campaign.message,
+        language: campaign.language
+      },
+      student: {
+        id: claimedStudent._id,
+        name: claimedStudent.studentName,
+        mobile: claimedStudent.mobile,
+        rowNumber: claimedStudent.sheetRowNumber,
+        status: claimedStudent.status
+      }
+    });
+
+  } catch (error) {
+    console.error("Claim Error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: error.message
+    });
+  }
+};
+
+
+// UPDATE CALL STATUS
 exports.updateCallStatus = async (req, res) => {
   try {
     const { campaignId, callLogId } = req.params;
@@ -51,7 +398,7 @@ exports.updateCallStatus = async (req, res) => {
       "failed"
     ];
 
-    // Ignore duplicate terminal webhook updates
+    // Prevent duplicate terminal updates
     if (terminalStatuses.includes(callLog.status)) {
       return res.json({
         success: true,
@@ -136,6 +483,65 @@ exports.updateCallStatus = async (req, res) => {
   } catch (error) {
     console.error("Update Call Status Error:", error);
 
+    return res.status(500).json({
+      success: false,
+      message: error.message
+    });
+  }
+};
+
+
+// RELEASE CLAIMED STUDENT
+exports.releaseClaimedStudent = async (req, res) => {
+  try {
+    const { campaignId, callLogId } = req.params;
+
+    const campaign = await Campaign.findOne({
+      _id: campaignId,
+      createdBy: req.user.id
+    });
+
+    if (!campaign) {
+      return res.status(404).json({
+        success: false,
+        message: "Campaign not found"
+      });
+    }
+
+    const student = await CallLog.findOneAndUpdate(
+      {
+        _id: callLogId,
+        campaignId: campaign._id,
+        status: "claimed"
+      },
+      {
+        $set: {
+          status: "pending"
+        },
+        $unset: {
+          claimedAt: 1,
+          claimExpiresAt: 1
+        }
+      },
+      {
+        new: true
+      }
+    );
+
+    if (!student) {
+      return res.status(404).json({
+        success: false,
+        message: "Claimed student not found"
+      });
+    }
+
+    return res.json({
+      success: true,
+      message: "Student released back to pending queue",
+      student
+    });
+
+  } catch (error) {
     return res.status(500).json({
       success: false,
       message: error.message
