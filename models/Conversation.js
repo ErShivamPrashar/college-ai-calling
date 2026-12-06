@@ -1,3 +1,4 @@
+
 const mongoose = require("mongoose");
 
 const conversationSchema = new mongoose.Schema(
@@ -7,6 +8,15 @@ const conversationSchema = new mongoose.Schema(
       required: true,
       unique: true
     },
+    campaignId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Campaign"
+    },
+    callLogId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "CallLog"
+    },
+    studentName: String,
     callStatus: String,
     callSuccessful: String,
     callDuration: Number,
