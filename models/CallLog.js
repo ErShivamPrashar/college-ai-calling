@@ -1,0 +1,47 @@
+
+const mongoose = require("mongoose");
+
+const callLogSchema = new mongoose.Schema({
+  campaignId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: "Campaign",
+    required: true
+  },
+  studentName: {
+    type: String,
+    required: true
+  },
+  mobile: {
+    type: String,
+    required: true
+  },
+  sheetRowNumber: {
+    type: Number,
+    required: true
+  },
+  status: {
+    type: String,
+    enum: [
+      "pending",
+      "initiated",
+      "in_progress",
+      "completed",
+      "no_answer",
+      "busy",
+      "failed"
+    ],
+    default: "pending"
+  },
+  callAttempts: {
+    type: Number,
+    default: 0
+  },
+  callSid: String,
+  conversationId: String,
+  calledAt: Date,
+  callDuration: Number
+}, {
+  timestamps: true
+});
+
+module.exports = mongoose.model("CallLog", callLogSchema);
