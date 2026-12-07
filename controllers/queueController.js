@@ -3,17 +3,23 @@ const Campaign = require("../models/Campaign");
 const CallLog = require("../models/CallLog");
 const sheets = require("../config/googleSheets");
 
-// NORMALIZE SHEET VALUES
+// ---------------- HELPERS ----------------
+
 const normalize = (value) =>
   String(value ?? "").trim().toLowerCase();
 
 const isYes = (value) =>
   ["yes", "true", "1", "y"].includes(normalize(value));
 
-const isNo = (value) =>
-  ["no", "false", "0", "n", ""].includes(normalize(value));
+const getSheetTab = () => {
+  const configuredRange = process.env.GOOGLE_SHEET_RANGE || "Sheet1!A:E";
+  return configuredRange.split("!")[0] || "Sheet1";
+};
 
-// CREATE / SYNC CALLING QUEUE
+const getSheetRowRange = (rowNumber) =>
+  `${getSheetTab()}!A${rowNumber}:E${rowNumber}`;
+
+// ---------------- CREATE / SYNC CALLING QUEUE ----------------
 
 exports.createCallingQueue = async (req, res) => {
   try {
@@ -64,24 +70,21 @@ exports.createCallingQueue = async (req, res) => {
     const students = rows.slice(1).map((row, index) => ({
       name: String(row[0] || "").trim(),
       mobile: String(row[1] || "").trim(),
-      rawStatus: normalize(row[2] || "pending"),
       status: normalize(row[2] || "pending"),
       consent: isYes(row[3]),
       optOut: isYes(row[4]),
-      rawConsent: row[3] ?? "",
-      rawOptOut: row[4] ?? "",
       rowNumber: index + 2
     })).filter(student => student.name && student.mobile);
 
-    // DEBUG: CHECK SHEET VALUES WITHOUT PRINTING PERSONAL DATA
-    console.log("QUEUE DEBUG:", students.map(s => ({
-      row: s.rowNumber,
-      status: s.rawStatus,
-      consent: s.rawConsent,
-      optOut: s.rawOptOut,
-      parsedConsent: s.consent,
-      parsedOptOut: s.optOut
-    })));
+    console.log(
+      "QUEUE DEBUG:",
+      students.map(student => ({
+        row: student.rowNumber,
+        status: student.status,
+        consent: student.consent,
+        optOut: student.optOut
+      }))
+    );
 
     for (const student of students) {
       const existingLog = await CallLog.findOne({
@@ -89,6 +92,7 @@ exports.createCallingQueue = async (req, res) => {
         sheetRowNumber: student.rowNumber
       });
 
+      // Update an existing record instead of creating a duplicate.
       if (existingLog) {
         existingLog.consent = student.consent;
         existingLog.optOut = student.optOut;
@@ -183,7 +187,8 @@ exports.createCallingQueue = async (req, res) => {
   }
 };
 
-// GET CALLING QUEUE
+// ---------------- GET CALLING QUEUE ----------------
+
 exports.getCallingQueue = async (req, res) => {
   try {
     const { campaignId } = req.params;
@@ -217,6 +222,8 @@ exports.getCallingQueue = async (req, res) => {
     });
 
   } catch (error) {
+    console.error("Get Queue Error:", error);
+
     return res.status(500).json({
       success: false,
       message: error.message
@@ -224,8 +231,8 @@ exports.getCallingQueue = async (req, res) => {
   }
 };
 
+// ---------------- GET NEXT PENDING STUDENT ----------------
 
-// GET NEXT PENDING STUDENT
 exports.getNextStudent = async (req, res) => {
   try {
     const { campaignId } = req.params;
@@ -276,6 +283,8 @@ exports.getNextStudent = async (req, res) => {
     });
 
   } catch (error) {
+    console.error("Get Next Student Error:", error);
+
     return res.status(500).json({
       success: false,
       message: error.message
@@ -283,8 +292,8 @@ exports.getNextStudent = async (req, res) => {
   }
 };
 
+// ---------------- CLAIM NEXT STUDENT (ATOMIC) ----------------
 
-// CLAIM NEXT STUDENT (ATOMIC)
 exports.claimNextStudent = async (req, res) => {
   try {
     const { campaignId } = req.params;
@@ -381,8 +390,8 @@ exports.claimNextStudent = async (req, res) => {
   }
 };
 
+// ---------------- UPDATE CALL STATUS ----------------
 
-// UPDATE CALL STATUS
 exports.updateCallStatus = async (req, res) => {
   try {
     const { campaignId, callLogId } = req.params;
@@ -526,8 +535,8 @@ exports.updateCallStatus = async (req, res) => {
   }
 };
 
+// ---------------- RELEASE CLAIMED STUDENT ----------------
 
-// RELEASE CLAIMED STUDENT
 exports.releaseClaimedStudent = async (req, res) => {
   try {
     const { campaignId, callLogId } = req.params;
@@ -578,6 +587,8 @@ exports.releaseClaimedStudent = async (req, res) => {
     });
 
   } catch (error) {
+    console.error("Release Student Error:", error);
+
     return res.status(500).json({
       success: false,
       message: error.message
@@ -585,8 +596,8 @@ exports.releaseClaimedStudent = async (req, res) => {
   }
 };
 
+// ---------------- PRE-CALL CONSENT RECHECK ----------------
 
-// PRE-CALL CONSENT RECHECK
 exports.preCallConsentCheck = async (req, res) => {
   try {
     const { campaignId, callLogId } = req.params;
@@ -626,7 +637,7 @@ exports.preCallConsentCheck = async (req, res) => {
 
     const response = await sheets.spreadsheets.values.get({
       spreadsheetId: process.env.GOOGLE_SHEET_ID,
-      range: `Sheet1!A${rowNumber}:E${rowNumber}`
+      range: getSheetRowRange(rowNumber)
     });
 
     const row = response.data.values?.[0] || [];
