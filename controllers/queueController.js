@@ -3,6 +3,16 @@ const Campaign = require("../models/Campaign");
 const CallLog = require("../models/CallLog");
 const sheets = require("../config/googleSheets");
 
+// NORMALIZE SHEET VALUES
+const normalize = (value) =>
+  String(value ?? "").trim().toLowerCase();
+
+const isYes = (value) =>
+  ["yes", "true", "1", "y"].includes(normalize(value));
+
+const isNo = (value) =>
+  ["no", "false", "0", "n", ""].includes(normalize(value));
+
 // CREATE / SYNC CALLING QUEUE
 exports.createCallingQueue = async (req, res) => {
   try {
@@ -41,17 +51,26 @@ exports.createCallingQueue = async (req, res) => {
 
     const rows = response.data.values || [];
 
+    let addedCount = 0;
+    let skippedCount = 0;
+
+    const skippedReasons = {
+      wrongStatus: 0,
+      noConsent: 0,
+      optedOut: 0
+    };
+
     const students = rows.slice(1).map((row, index) => ({
       name: String(row[0] || "").trim(),
       mobile: String(row[1] || "").trim(),
-      status: String(row[2] || "pending").trim().toLowerCase(),
-      consent: String(row[3] || "no").trim().toLowerCase() === "yes",
-      optOut: String(row[4] || "no").trim().toLowerCase() === "yes",
+      rawStatus: normalize(row[2] || "pending"),
+      status: normalize(row[2] || "pending"),
+      consent: isYes(row[3]),
+      optOut: isYes(row[4]),
+      rawConsent: row[3] ?? "",
+      rawOptOut: row[4] ?? "",
       rowNumber: index + 2
     })).filter(student => student.name && student.mobile);
-
-    let addedCount = 0;
-    let skippedCount = 0;
 
     for (const student of students) {
       const existingLog = await CallLog.findOne({
@@ -60,26 +79,32 @@ exports.createCallingQueue = async (req, res) => {
       });
 
       if (existingLog) {
-        // Always sync latest consent and opt-out preferences
         existingLog.consent = student.consent;
         existingLog.optOut = student.optOut;
 
-        // Never reset previously processed calls
         if (existingLog.status === "pending") {
           existingLog.studentName = student.name;
           existingLog.mobile = student.mobile;
         }
 
         await existingLog.save();
-
         continue;
       }
 
-      if (
-        student.status !== "pending" ||
-        !student.consent ||
-        student.optOut
-      ) {
+      if (student.status !== "pending") {
+        skippedReasons.wrongStatus++;
+        skippedCount++;
+        continue;
+      }
+
+      if (!student.consent) {
+        skippedReasons.noConsent++;
+        skippedCount++;
+        continue;
+      }
+
+      if (student.optOut) {
+        skippedReasons.optedOut++;
         skippedCount++;
         continue;
       }
@@ -131,7 +156,9 @@ exports.createCallingQueue = async (req, res) => {
       totalStudents: totalLogs,
       pendingStudents: pendingCount,
       addedStudents: addedCount,
-      skippedStudents: skippedCount
+      skippedStudents: skippedCount,
+      skippedReasons,
+      sheetStudentsRead: students.length
     });
 
   } catch (error) {
@@ -398,7 +425,6 @@ exports.updateCallStatus = async (req, res) => {
       "failed"
     ];
 
-    // Prevent duplicate terminal updates
     if (terminalStatuses.includes(callLog.status)) {
       return res.json({
         success: true,
@@ -550,7 +576,6 @@ exports.releaseClaimedStudent = async (req, res) => {
 };
 
 
-
 // PRE-CALL CONSENT RECHECK
 exports.preCallConsentCheck = async (req, res) => {
   try {
@@ -587,7 +612,6 @@ exports.preCallConsentCheck = async (req, res) => {
       });
     }
 
-    // Read latest student data from Google Sheet
     const rowNumber = callLog.sheetRowNumber;
 
     const response = await sheets.spreadsheets.values.get({
@@ -597,17 +621,12 @@ exports.preCallConsentCheck = async (req, res) => {
 
     const row = response.data.values?.[0] || [];
 
-    const latestConsent =
-      String(row[3] || "no").trim().toLowerCase() === "yes";
+    const latestConsent = isYes(row[3]);
+    const latestOptOut = isYes(row[4]);
 
-    const latestOptOut =
-      String(row[4] || "no").trim().toLowerCase() === "yes";
-
-    // Update latest permission in MongoDB
     callLog.consent = latestConsent;
     callLog.optOut = latestOptOut;
 
-    // Block the call if consent is missing or student opted out
     if (!latestConsent || latestOptOut) {
       callLog.status = "pending";
       callLog.claimedAt = undefined;
