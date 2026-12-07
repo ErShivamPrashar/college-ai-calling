@@ -12,14 +12,55 @@ const isYes = (value) =>
   ["yes", "true", "1", "y"].includes(normalize(value));
 
 const getSheetTab = () => {
-  const configuredRange = process.env.GOOGLE_SHEET_RANGE || "Sheet1!A:E";
+  const configuredRange =
+    process.env.GOOGLE_SHEET_RANGE || "Sheet1!A:E";
+
   return configuredRange.split("!")[0] || "Sheet1";
 };
 
 const getSheetRowRange = (rowNumber) =>
   `${getSheetTab()}!A${rowNumber}:E${rowNumber}`;
 
-// ---------------- CREATE / SYNC CALLING QUEUE ----------------
+// ---------------- N8N WEBHOOK ----------------
+
+const triggerN8nWebhook = async (campaign) => {
+  const webhookUrl = process.env.N8N_START_WEBHOOK_URL;
+  const webhookSecret = process.env.N8N_WEBHOOK_SECRET;
+
+  if (!webhookUrl || !webhookSecret) {
+    throw new Error("n8n webhook configuration missing");
+  }
+
+  const response = await fetch(webhookUrl, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-shivexa-secret": webhookSecret
+    },
+    body: JSON.stringify({
+      campaign_id: campaign._id.toString(),
+      campaign_title: campaign.title,
+      message: campaign.message,
+      language: campaign.language || "Hindi",
+      source: "frontend"
+    }),
+    signal: AbortSignal.timeout(15000)
+  });
+
+  const responseText = await response.text();
+
+  if (!response.ok) {
+    throw new Error(
+      `n8n webhook failed: ${response.status} ${responseText}`
+    );
+  }
+
+  console.log("N8N WEBHOOK SUCCESS:", responseText);
+
+  return true;
+};
+
+// ---------------- CREATE / SYNC QUEUE ----------------
 
 exports.createCallingQueue = async (req, res) => {
   try {
@@ -76,23 +117,12 @@ exports.createCallingQueue = async (req, res) => {
       rowNumber: index + 2
     })).filter(student => student.name && student.mobile);
 
-    console.log(
-      "QUEUE DEBUG:",
-      students.map(student => ({
-        row: student.rowNumber,
-        status: student.status,
-        consent: student.consent,
-        optOut: student.optOut
-      }))
-    );
-
     for (const student of students) {
       const existingLog = await CallLog.findOne({
         campaignId: campaign._id,
         sheetRowNumber: student.rowNumber
       });
 
-      // Update an existing record instead of creating a duplicate.
       if (existingLog) {
         existingLog.consent = student.consent;
         existingLog.optOut = student.optOut;
@@ -165,9 +195,24 @@ exports.createCallingQueue = async (req, res) => {
 
     await campaign.save();
 
+    // Trigger n8n only after successful queue synchronization.
+    let webhookTriggered = false;
+    let webhookError = null;
+
+    if (pendingCount > 0) {
+      try {
+        webhookTriggered = await triggerN8nWebhook(campaign);
+      } catch (error) {
+        webhookError = error.message;
+        console.error("N8N TRIGGER ERROR:", error.message);
+      }
+    }
+
     return res.status(200).json({
       success: true,
       message: "Calling queue synchronized successfully",
+      webhookTriggered,
+      webhookError,
       totalStudents: totalLogs,
       pendingStudents: pendingCount,
       addedStudents: addedCount,
@@ -292,7 +337,7 @@ exports.getNextStudent = async (req, res) => {
   }
 };
 
-// ---------------- CLAIM NEXT STUDENT (ATOMIC) ----------------
+// ---------------- CLAIM NEXT STUDENT ----------------
 
 exports.claimNextStudent = async (req, res) => {
   try {
@@ -318,10 +363,7 @@ exports.claimNextStudent = async (req, res) => {
     }
 
     const now = new Date();
-
-    const expiresAt = new Date(
-      now.getTime() + 2 * 60 * 1000
-    );
+    const expiresAt = new Date(now.getTime() + 2 * 60 * 1000);
 
     const claimedStudent = await CallLog.findOneAndUpdate(
       {
@@ -330,14 +372,8 @@ exports.claimNextStudent = async (req, res) => {
         optOut: false,
         $or: [
           { status: "pending" },
-          {
-            status: "claimed",
-            claimExpiresAt: { $lte: now }
-          },
-          {
-            status: "claimed",
-            claimExpiresAt: { $exists: false }
-          }
+          { status: "claimed", claimExpiresAt: { $lte: now } },
+          { status: "claimed", claimExpiresAt: { $exists: false } }
         ]
       },
       {
@@ -452,20 +488,14 @@ exports.updateCallStatus = async (req, res) => {
       });
     }
 
-    if (
-      status === "initiated" &&
-      callLog.status !== "claimed"
-    ) {
+    if (status === "initiated" && callLog.status !== "claimed") {
       return res.status(409).json({
         success: false,
         message: "Student must be claimed before initiating"
       });
     }
 
-    if (
-      status === "in_progress" &&
-      callLog.status !== "initiated"
-    ) {
+    if (status === "in_progress" && callLog.status !== "initiated") {
       return res.status(409).json({
         success: false,
         message: "Call must be initiated first"
@@ -490,9 +520,7 @@ exports.updateCallStatus = async (req, res) => {
     callLog.status = status;
     callLog.claimExpiresAt = undefined;
 
-    if (callSid) {
-      callLog.callSid = callSid;
-    }
+    if (callSid) callLog.callSid = callSid;
 
     if (
       callDuration !== undefined &&
@@ -560,17 +588,13 @@ exports.releaseClaimedStudent = async (req, res) => {
         status: "claimed"
       },
       {
-        $set: {
-          status: "pending"
-        },
+        $set: { status: "pending" },
         $unset: {
           claimedAt: 1,
           claimExpiresAt: 1
         }
       },
-      {
-        new: true
-      }
+      { new: true }
     );
 
     if (!student) {
