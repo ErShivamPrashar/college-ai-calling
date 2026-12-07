@@ -47,17 +47,25 @@ const callLogSchema = new mongoose.Schema(
     callSid: String,
     conversationId: String,
 
+    // ElevenLabs conversation data
+    transcript: String,
+    transcriptSummary: String,
+    sentiment: String,
+    callSuccessful: Boolean,
+    disconnectionReason: String,
+
     claimedAt: Date,
     claimExpiresAt: Date,
 
     consent: {
-  type: Boolean,
-  default: false
-},
-optOut: {
-  type: Boolean,
-  default: false
-},
+      type: Boolean,
+      default: false
+    },
+
+    optOut: {
+      type: Boolean,
+      default: false
+    },
 
     calledAt: Date,
     callDuration: Number
