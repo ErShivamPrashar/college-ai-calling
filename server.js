@@ -10,6 +10,13 @@ const app = express();
 
 // Middleware
 app.use(cors());
+
+// ElevenLabs webhook MUST come before express.json()
+app.use(
+  "/api/webhooks/elevenlabs",
+  require("./routes/elevenlabsRoutes")
+);
+
 app.use(express.json());
 
 // Health check
