@@ -14,6 +14,7 @@ const isNo = (value) =>
   ["no", "false", "0", "n", ""].includes(normalize(value));
 
 // CREATE / SYNC CALLING QUEUE
+
 exports.createCallingQueue = async (req, res) => {
   try {
     const { campaignId } = req.body;
@@ -71,6 +72,16 @@ exports.createCallingQueue = async (req, res) => {
       rawOptOut: row[4] ?? "",
       rowNumber: index + 2
     })).filter(student => student.name && student.mobile);
+
+    // DEBUG: CHECK SHEET VALUES WITHOUT PRINTING PERSONAL DATA
+    console.log("QUEUE DEBUG:", students.map(s => ({
+      row: s.rowNumber,
+      status: s.rawStatus,
+      consent: s.rawConsent,
+      optOut: s.rawOptOut,
+      parsedConsent: s.consent,
+      parsedOptOut: s.optOut
+    })));
 
     for (const student of students) {
       const existingLog = await CallLog.findOne({
@@ -171,7 +182,6 @@ exports.createCallingQueue = async (req, res) => {
     });
   }
 };
-
 
 // GET CALLING QUEUE
 exports.getCallingQueue = async (req, res) => {
