@@ -2,7 +2,9 @@
 const express = require("express");
 const mongoose = require("mongoose");
 const { ElevenLabsClient } = require("@elevenlabs/elevenlabs-js");
+
 const CallLog = require("../models/CallLog");
+const sheets = require("../config/googleSheets");
 
 const router = express.Router();
 
@@ -25,7 +27,7 @@ router.post(
         });
       }
 
-      // Verify HMAC signature
+      // Verify ElevenLabs webhook signature
       const event = await elevenlabs.webhooks.constructEvent(
         req.body,
         signature,
@@ -51,7 +53,7 @@ router.post(
         });
       }
 
-      // Transcript array to readable text
+      // Prepare transcript
       const transcript = Array.isArray(data.transcript)
         ? data.transcript
             .map(item => `${item.role}: ${item.message || ""}`)
@@ -61,7 +63,7 @@ router.post(
       const analysis = data.analysis || {};
       const metadata = data.metadata || {};
 
-      // Match only using a trusted CallLog ID or existing conversation ID
+      // Get CallLog ID from dynamic variables
       const dynamicVariables =
         data.conversation_initiation_client_data?.dynamic_variables || {};
 
@@ -69,7 +71,10 @@ router.post(
 
       let callLog = null;
 
-      if (callLogId && mongoose.Types.ObjectId.isValid(callLogId)) {
+      if (
+        callLogId &&
+        mongoose.Types.ObjectId.isValid(callLogId)
+      ) {
         callLog = await CallLog.findById(callLogId);
       }
 
@@ -82,15 +87,17 @@ router.post(
 
         return res.status(200).json({
           success: true,
-          message: "Webhook verified; no matching CallLog",
+          message: "No matching CallLog",
           conversationId
         });
       }
 
-      // Save conversation details
+      // Save ElevenLabs conversation details
       callLog.conversationId = conversationId;
       callLog.transcript = transcript;
-      callLog.transcriptSummary = analysis.transcript_summary || "";
+      callLog.transcriptSummary =
+        analysis.transcript_summary || "";
+
       callLog.callSuccessful =
         analysis.call_successful === "success";
 
@@ -104,22 +111,69 @@ router.post(
         );
       }
 
+      // Update status after completed conversation
       if (data.status === "done") {
         callLog.status = "completed";
       }
 
+      // Save MongoDB
       await callLog.save();
 
       console.log("CALL LOG UPDATED:", conversationId);
 
+      // Update same student row in Google Sheets
+      const spreadsheetId = process.env.GOOGLE_SHEET_ID;
+
+      if (!spreadsheetId) {
+        throw new Error("GOOGLE_SHEET_ID is missing");
+      }
+
+      if (!callLog.sheetRowNumber) {
+        throw new Error("Student sheet row number is missing");
+      }
+
+      const sheetStatus = {
+        pending: "Pending",
+        claimed: "Claimed",
+        initiated: "Initiated",
+        in_progress: "In Progress",
+        completed: "Completed",
+        no_answer: "No Answer",
+        busy: "Busy",
+        failed: "Failed"
+      };
+
+      const displayStatus =
+        sheetStatus[callLog.status] || callLog.status;
+
+      await sheets.spreadsheets.values.update({
+        spreadsheetId,
+        range: `Sheet1!C${callLog.sheetRowNumber}`,
+        valueInputOption: "RAW",
+        requestBody: {
+          values: [[displayStatus]]
+        }
+      });
+
+      console.log(
+        "GOOGLE SHEET STATUS UPDATED:",
+        callLog.studentName,
+        displayStatus
+      );
+
       return res.status(200).json({
         success: true,
-        message: "CallLog updated successfully",
-        conversationId
+        message: "CallLog and Google Sheet updated successfully",
+        student: callLog.studentName,
+        status: callLog.status,
+        sheetRowNumber: callLog.sheetRowNumber
       });
 
     } catch (error) {
-      console.error("ELEVENLABS WEBHOOK ERROR:", error.message);
+      console.error(
+        "ELEVENLABS WEBHOOK ERROR:",
+        error.message
+      );
 
       return res.status(500).json({
         success: false,
