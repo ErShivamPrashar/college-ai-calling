@@ -11,6 +11,7 @@
   "license": "ISC",
   "description": "",
   "dependencies": {
+    "@elevenlabs/elevenlabs-js": "^2.81.0",
     "axios": "^1.22.0",
     "bcryptjs": "^3.0.3",
     "cors": "^2.8.6",
